@@ -53,35 +53,49 @@ SEED_ITEMS: list[tuple[str, str, str, str, int, float, float]] = [
 
 
 def get_connection(db_path: Path = DB_PATH) -> sqlite3.Connection:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path), timeout=30.0, isolation_level=None)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
-    conn.execute("PRAGMA journal_mode = WAL;")
     conn.execute("PRAGMA busy_timeout = 5000;")
+    try:
+        conn.execute("PRAGMA journal_mode = WAL;")
+    except sqlite3.OperationalError:
+        conn.execute("PRAGMA journal_mode = DELETE;")
     return conn
 
 
 @contextmanager
 def transaction(db_path: Path = DB_PATH) -> Iterator[sqlite3.Connection]:
     conn = get_connection(db_path)
+    started = False
     try:
         conn.execute("BEGIN IMMEDIATE;")
+        started = True
         yield conn
-        conn.execute("COMMIT;")
+        if conn.in_transaction:
+            conn.execute("COMMIT;")
     except Exception:
-        try:
-            conn.execute("ROLLBACK;")
-        except sqlite3.Error:
-            pass
+        if started and conn.in_transaction:
+            try:
+                conn.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
         raise
     finally:
         conn.close()
 
 
 def init_db(db_path: Path = DB_PATH) -> None:
-    with transaction(db_path) as conn:
+    # Tworzenie tabel i indeksów wykonujemy osobno, bo DDL/executescript potrafi
+    # niejawnie zamknąć transakcję w SQLite.
+    conn = get_connection(db_path)
+    try:
         conn.executescript(SCHEMA_SQL)
+    finally:
+        conn.close()
 
+    with transaction(db_path) as conn:
         existing_count = conn.execute("SELECT COUNT(*) AS cnt FROM items").fetchone()["cnt"]
         if existing_count == 0:
             for sku, nazwa, kat, jm, ulamki, stan, min_stan in SEED_ITEMS:
